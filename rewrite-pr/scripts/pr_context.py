@@ -23,6 +23,7 @@ import re
 import subprocess
 import sys
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 
 PR_FIELDS = [
@@ -145,6 +146,64 @@ def find_template(api, owner, name):
                 names = ", ".join(s.get("name", "") for s in sub if isinstance(s, dict))
                 return item["path"] + "/", f"(multiple templates: {names})"
     return None, None
+
+
+def fetch_text(api, owner, name, path, ref):
+    f = gh_json(api + [f"repos/{owner}/{name}/contents/{path}?ref={ref}"], check=False)
+    if isinstance(f, dict) and f.get("content"):
+        return base64.b64decode(f["content"]).decode("utf-8", "replace")
+    return None
+
+
+DEPLOY_HINTS = [("terraform apply", r"terraform\s+apply|tofu\s+apply"), ("helm", r"helm\s+(upgrade|install)"),
+                ("kubectl apply", r"kubectl\s+apply"), ("docker push", r"docker\s+push|push:\s*true"),
+                (":latest tag", r":latest\b"), ("deploy", r"\bdeploy"), ("publish/release", r"\b(publish|release)\b"),
+                ("sync", r"\bsync\b")]
+
+
+def merge_workflows(api, owner, name, base, changed_paths, default=None):
+    """Workflows that run when this PR merges (into its base, and into the default branch if it's
+    stacked on another PR's branch), with hints about what they do."""
+    targets = [base] + ([default] if default and default != base else [])
+    ref = default or base
+    listing = gh_json(api + [f"repos/{owner}/{name}/contents/.github/workflows?ref={ref}"], check=False)
+    if not isinstance(listing, list):
+        return []
+    paths = [i["path"] for i in listing if i.get("type") == "file" and i.get("name", "").endswith((".yml", ".yaml"))][:40]
+    with ThreadPoolExecutor(max_workers=8) as ex:
+        texts = list(ex.map(lambda pth: fetch_text(api, owner, name, pth, ref), paths))
+    found = []
+    for pth, text in zip(paths, texts):
+        if not text:
+            continue
+        on = re.search(r"(?ms)^on:\s*(.*?)(?=^\S)", text + "\nzz:")
+        trig = on.group(1) if on else ""
+        if re.match(r"^on:\s*\[?.*\bpush\b", text, re.M):
+            trig += " push"
+        why = []
+        if re.search(r"\bpush\b", trig):
+            br = re.search(r"push:\s*\n\s+branches(?:-ignore)?:\s*\[?([^\]\n]*)\]?((?:\n\s+-\s*\S+)*)", trig)
+            names = (br.group(1) + " " + br.group(2)) if br else ""
+            hit = [t for t in targets if not br or re.search(rf"(^|[\s,'\"\[]){re.escape(t)}($|[\s,'\"\]])", names) or "*" in names]
+            if hit:
+                why.append("push to " + " or ".join(hit))
+        if re.search(r"\bschedule\b", trig):
+            why.append("schedule")
+        if not why:
+            continue
+        pf = re.search(r"push:[\s\S]*?paths:\s*\n((?:\s+-\s*.+\n)+)", trig)
+        if pf and "push" in " ".join(why):
+            pats = [x.strip().lstrip("- ").strip("'\"") for x in pf.group(1).splitlines() if x.strip()]
+            pref = [x.split("*")[0] for x in pats if not x.startswith("!")]
+            if pref and not any(cp.startswith(pr) for cp in changed_paths for pr in pref):
+                why = [w for w in why if not w.startswith("push")]
+                if not why:
+                    continue
+        hints = [h for h, rx in DEPLOY_HINTS if re.search(rx, text, re.I)]
+        title = re.search(r"(?m)^name:\s*(.+)$", text)
+        found.append(f"- {title.group(1).strip() if title else pth} ({pth}): runs on {', '.join(why)}"
+                     + (f"; mentions {', '.join(hints)}" if hints else ""))
+    return found
 
 
 def main():
@@ -282,6 +341,9 @@ def main():
             p("## Diff\n(could not fetch: " + one_line(r.stderr, 300) + ")\n")
         else:
             chunks = split_diff(r.stdout)
+            # Behavior lives in non-test files: show those first, then tests, so the line budget goes to what matters.
+            test_rx = re.compile(r"(^|/)(tests?|__tests__|spec|testdata|fixtures)/|[._-](test|spec)\.[A-Za-z0-9]+$|(^|/)test_[^/]+$", re.I)
+            chunks.sort(key=lambda c: bool(test_rx.search(c["path"])))
             shown, skipped, total, budget, cut = [], [], 0, a.max_diff_lines, []
             for ch in chunks:
                 if NOISY_FILE.search(ch["path"]):
@@ -394,6 +456,38 @@ def main():
             p("(none found)")
         p("")
 
+    # What runs on merge, and who owns the code
+    base = pr.get("baseRefName") or "main"
+    changed = [f.get("path", "") for f in files]
+    repo_info = gh_json(api + [f"repos/{owner}/{name}"], check=False) or {}
+    default = repo_info.get("default_branch") if isinstance(repo_info, dict) else None
+    wf = merge_workflows(api, owner, name, base, changed, default)
+    p("## What runs when this merges")
+    if default and default != base:
+        auto_del = repo_info.get("delete_branch_on_merge") if isinstance(repo_info, dict) else None
+        p(f"This PR targets `{base}`, not `{default}`: it's stacked on another branch."
+          + (" The repo doesn't delete branches on merge, so GitHub won't retarget this PR when its base merges."
+             if auto_del is False else ""))
+    if wf:
+        p("Workflows on the base branch that run on push or on a schedule (check what merging deploys, syncs or publishes):")
+        for line in wf:
+            p(line)
+    else:
+        p("(no push-triggered or scheduled workflows found)")
+    for cpath in (".github/CODEOWNERS", "CODEOWNERS", "docs/CODEOWNERS", None):
+        if cpath is None:
+            p("### CODEOWNERS: none found")
+            break
+        co = fetch_text(api, owner, name, cpath, base)
+        if co:
+            rules = [l for l in co.splitlines() if l.strip() and not l.lstrip().startswith("#")]
+            rel = [l for l in rules if any(c.startswith(l.split()[0].lstrip("/").split("*")[0]) for c in changed)] or rules
+            p(f"### CODEOWNERS ({cpath}), rules that match the changed files" if rel is not rules else f"### CODEOWNERS ({cpath})")
+            for l in rel[:15]:
+                p("- " + l.strip())
+            break
+    p("")
+
     # Conventions
     p("## Repo conventions")
     tpath, tpl = find_template(api, owner, name)
@@ -427,7 +521,7 @@ def main():
         for shared, r in scored[:3]:
             b = r.get("body") or ""
             p(f"- #{r.get('number')} by {login(r.get('author'))}, shares {shared} file(s), {len(b.split())} words: "
-              f"{r.get('title')} — {one_line(b, 200) or '(empty)'}")
+              f"{r.get('title')}: {one_line(b, 200) or '(empty)'}")
     mine = gh_json(["pr", "list", "-R", repo_arg, "--state", "merged", "--author", author, "--limit", "7",
                     "--json", "number,title,body"], check=False) or []
     mine = [r for r in mine if r.get("number") != number][:5]
@@ -439,7 +533,10 @@ def main():
             p(f"- #{r.get('number')} ({len(b.split())} words): {one_line(b, 160) or '(empty)'}")
     p("")
 
-    sys.stdout.write("\n".join(out) + "\n")
+    report = "\n".join(out) + "\n"
+    with open(os.path.join(snap_dir, "context.md"), "w") as f:
+        f.write(report)
+    sys.stdout.write(report)
 
 
 if __name__ == "__main__":
