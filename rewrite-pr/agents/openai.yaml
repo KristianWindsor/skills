@@ -1,0 +1,4 @@
+interface:
+  display_name: "Rewrite PR"
+  short_description: "Preview clearer titles and descriptions for an existing PR"
+  default_prompt: "Use $rewrite-pr to improve this pull request’s title and description and show me options before editing GitHub."
